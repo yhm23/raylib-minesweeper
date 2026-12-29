@@ -1,5 +1,7 @@
 # C 语言程序设计基础 · 期末大作业统一工程模板
 
+> **项目进展中（扫雷 Minesweeper）**：本仓库正在把课程模板改造成 C99 + raylib 6.0 的图形化扫雷。需求与模块设计见 [docs/DESIGN.md](docs/DESIGN.md)；在扫雷功能完成前，下文仍是课程模板自带的贪吃蛇说明，最终会整体重写。
+
 **平台：Windows 11 | GCC (MinGW-w64) | CMake | mingw32-make | VS Code | Git | raylib 6.0**
 
 这是面向大一上学期的 **C99 图形程序工程模板**，自带一个完整的贪吃蛇示例。示例展示 **结构体、数组、函数、指针、多文件编译、文件读写和图形交互**，最高分保存到 `data/best_score.txt`。
