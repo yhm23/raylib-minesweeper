@@ -1,7 +1,6 @@
 # ============================================================================
-# C 语言程序设计基础 · 期末项目统一工程模板
-# 构建系统：CMake + MinGW Makefiles（GCC / mingw32-make）
-# 说明：学生通常只需要修改下面标有 TODO 的地方；其余构建配置保持原样。
+# 扫雷 Minesweeper · 期末项目
+# C99 + raylib 6.0 + CMake + MinGW Makefiles（GCC / mingw32-make）
 # ============================================================================
 cmake_minimum_required(VERSION 3.24)
 project(CFinalProject LANGUAGES C)
@@ -22,7 +21,7 @@ set(BUILD_GAMES OFF CACHE BOOL "Build raylib games" FORCE)
 #   A. 离线：把官方 raylib 6.0 源码放到 third_party/raylib/
 #      （raylib 的 CMakeLists.txt 必须直接位于该目录）。
 #   B. 联网：首次配置时由 FetchContent 下载固定标签 6.0 到 build/_deps/。
-# 注意：GIT_TAG 固定为课程版本 6.0，不要改成其他版本。
+# 注意：GIT_TAG 固定为 raylib 6.0，不要改成其他版本。
 if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/raylib/CMakeLists.txt")
     message(STATUS "raylib source: third_party/raylib (offline)")
     add_subdirectory(third_party/raylib "${CMAKE_BINARY_DIR}/raylib-local-build")
@@ -41,22 +40,15 @@ else()
     FetchContent_MakeAvailable(raylib)
 endif()
 
-# 可执行程序 c_final_project 的源文件列表。
-# 注意：tools\run.cmd 和课程文档都按 c_final_project.exe 查找产物，不要随意改目标名。
-# TODO(STUDENT): 每新增一个业务 .c 文件，都必须加到下面的列表里；否则该文件
-#               不会参与编译，常见现象是 undefined reference。头文件 .h 不用加。
+# 游戏可执行程序：所有参与编译的 .c 源文件都要列在这里（头文件 .h 不用加）。
 add_executable(c_final_project
     src/main.c
-    src/score.c
-    src/snake.c
-    src/game.c
-    # TODO(STUDENT): 在这里添加你自己的源文件，例如：
-    # src/your_module.c
+    src/minefield.c
 )
 
-# 把 include/ 加入头文件搜索路径，main.c 才能写 #include "game.h" / "score.h"。
+# include/ 加入头文件搜索路径，main.c 才能写 #include "minefield.h"。
 target_include_directories(c_final_project PRIVATE "${CMAKE_SOURCE_DIR}/include")
-# raylib 静态库由上面的 FetchContent / add_subdirectory 提供。
+# raylib 静态库由上面的 add_subdirectory / FetchContent 提供。
 target_link_libraries(c_final_project PRIVATE raylib)
 
 # 打开常见警告，尽早发现未初始化变量、类型不匹配等问题。
@@ -65,26 +57,16 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 endif()
 
 # ----------------------------------------------------------------------------
-# 纯 C 标准库测试：不依赖 raylib，也不会打开窗口。
+# 纯 C 单元测试：不依赖 raylib，也不会打开窗口。
 # 运行方式：ctest --test-dir build --output-on-failure
 # ----------------------------------------------------------------------------
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(score_tests tests/test_score.c src/score.c)
-    target_include_directories(score_tests PRIVATE "${CMAKE_SOURCE_DIR}/include")
+    # minefield 核心逻辑测试（不链接 raylib）。
+    add_executable(minefield_tests tests/test_minefield.c src/minefield.c)
+    target_include_directories(minefield_tests PRIVATE "${CMAKE_SOURCE_DIR}/include")
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(score_tests PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(minefield_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
-    add_test(NAME score_storage COMMAND score_tests)
-
-    # 贪吃蛇核心逻辑测试：不依赖 raylib，也不会打开窗口。
-    add_executable(game_tests tests/test_game.c src/snake.c src/game.c)
-    target_include_directories(game_tests PRIVATE "${CMAKE_SOURCE_DIR}/include")
-    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        target_compile_options(game_tests PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
-    add_test(NAME game_logic COMMAND game_tests)
-
-    # TODO(STUDENT): 为自己的核心数据处理模块增加测试程序，并像上面一样用
-    #               add_test 注册；测试应能在不打开窗口的情况下运行。
+    add_test(NAME minefield_logic COMMAND minefield_tests)
 endif()
