@@ -44,6 +44,7 @@ endif()
 add_executable(c_final_project
     src/main.c
     src/minefield.c
+    src/game.c
 )
 
 # include/ 加入头文件搜索路径，main.c 才能写 #include "minefield.h"。
@@ -69,4 +70,12 @@ if(BUILD_TESTING)
         target_compile_options(minefield_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME minefield_logic COMMAND minefield_tests)
+
+    # game 状态机测试（链接纯 C 的 game 与 minefield，不依赖 raylib）。
+    add_executable(game_tests tests/test_game.c src/game.c src/minefield.c)
+    target_include_directories(game_tests PRIVATE "${CMAKE_SOURCE_DIR}/include")
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(game_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME game_logic COMMAND game_tests)
 endif()
