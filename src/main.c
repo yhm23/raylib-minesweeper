@@ -1,7 +1,7 @@
 /* raylib 程序入口与界面层。
- * M11：在 M10 的交互基础上加入翻开涟漪、旗子弹跳、踩雷抖动与扩散圆环、
- * 点炸地雷高亮和错误旗叉号；所有动画状态都只保存在界面层，
- * 纯 C 模块和单元测试不受影响。 */
+ * M12：在 M10/M11 的交互与动画基础上打磨视觉：柔和的未翻开格边缘、
+ * 斜刺地雷、圆润旗座、数字阴影、交替底纹与半透明圆角终局卡片；
+ * 所有界面状态都只保存在界面层，纯 C 模块和单元测试不受影响。 */
 #include "game.h"
 #include "raylib.h"
 #include "score.h"
@@ -343,8 +343,10 @@ static void DrawFlagIcon(Rectangle tile)
     DrawRectangle((int)pole_x - 1, (int)pole_top, 3,
                   (int)(pole_bottom - pole_top), COLOR_FLAG_DARK);
     DrawTriangle(top, bottom, right, COLOR_FLAG);
-    DrawRectangle((int)(tile.x + tile.width * 0.27f), (int)pole_bottom - 2,
-                  (int)(tile.width * 0.46f), 4, COLOR_FLAG_DARK);
+    DrawRectangleRounded((Rectangle){ tile.x + tile.width * 0.27f,
+                                      pole_bottom - 2.0f,
+                                      tile.width * 0.46f, 4.0f },
+                         0.65f, 6, COLOR_FLAG_DARK);
 }
 
 static void DrawMineIcon(Rectangle tile, float alpha)
@@ -362,6 +364,21 @@ static void DrawMineIcon(Rectangle tile, float alpha)
                   (int)(spike * 2.0f), 3, mine_color);
     DrawRectangle((int)center_x - 1, (int)(center_y - spike), 3,
                   (int)(spike * 2.0f), mine_color);
+    {
+        /* 补上 45° 斜刺：端点与横竖刺等距，让地雷一眼可辨。 */
+        float diagonal = spike * 0.7071f;
+        float diagonal_thickness = radius * 0.32f;
+
+        if (diagonal_thickness < 2.0f) {
+            diagonal_thickness = 2.0f;
+        }
+        DrawLineEx((Vector2){ center_x - diagonal, center_y - diagonal },
+                   (Vector2){ center_x + diagonal, center_y + diagonal },
+                   diagonal_thickness, mine_color);
+        DrawLineEx((Vector2){ center_x + diagonal, center_y - diagonal },
+                   (Vector2){ center_x - diagonal, center_y + diagonal },
+                   diagonal_thickness, mine_color);
+    }
     DrawCircleV(center, radius, mine_color);
     DrawCircleV(glint, radius * 0.24f, glint_color);
 }
@@ -434,21 +451,23 @@ static void DrawCell(const Cell *cell, Rectangle tile, bool alternate,
             DrawMineIcon(draw_tile, alpha);
         } else if (cell->adjacent_mines > 0) {
             char digit[2];
-            int font_size = (int)(draw_tile.width * 0.58f);
+            /* 取 24 / 20 这类清晰档位，默认位图字体放大后不容易发虚。 */
+            int font_size = draw_tile.width >= 40.0f ? 24 : 20;
             int text_width;
+            int text_x;
+            int text_y;
 
             digit[0] = (char)('0' + cell->adjacent_mines);
             digit[1] = '\0';
-            if (font_size < 12) {
-                font_size = 12;
-            }
             text_width = MeasureText(digit, font_size);
-            DrawText(digit,
-                     (int)(draw_tile.x +
-                           (draw_tile.width - (float)text_width) * 0.5f),
-                     (int)(draw_tile.y +
-                           (draw_tile.height - (float)font_size) * 0.5f),
-                     font_size,
+            text_x = (int)(draw_tile.x +
+                           (draw_tile.width - (float)text_width) * 0.5f);
+            text_y = (int)(draw_tile.y +
+                           (draw_tile.height - (float)font_size) * 0.5f);
+            /* 1px 暗色投影，提升数字与底色的对比度。 */
+            DrawText(digit, text_x + 1, text_y + 1, font_size,
+                     WithAlpha(COLOR_BOARD_SHADOW, alpha * 0.75f));
+            DrawText(digit, text_x, text_y, font_size,
                      WithAlpha(NumberColor(cell->adjacent_mines), alpha));
         }
         return;
@@ -475,22 +494,14 @@ static void DrawCell(const Cell *cell, Rectangle tile, bool alternate,
         DrawRectangleRounded(face, 0.16f, 4, COLOR_TILE_LIGHT);
     }
 
-    if (size >= 24 && !visual->pressed) {
-        int px = (int)face.x;
-        int py = (int)face.y;
-        int fw = (int)face.width;
-        int fh = (int)face.height;
-        int bevel = 3;
-        int thickness = size >= 34 ? 3 : 2;
+    if (!visual->pressed) {
+        /* 只留一圈低对比度的细描边，替代过去四条生硬的斜角线。 */
+        Rectangle rim = { face.x + 1.0f, face.y + 1.0f,
+                          face.width - 2.0f, face.height - 2.0f };
 
-        DrawRectangle(px + bevel, py + bevel, fw - bevel * 2, thickness,
-                      COLOR_TILE_HIGHLIGHT);
-        DrawRectangle(px + bevel, py + bevel, thickness, fh - bevel * 2,
-                      COLOR_TILE_HIGHLIGHT);
-        DrawRectangle(px + bevel, py + fh - bevel - thickness,
-                      fw - bevel * 2, thickness, COLOR_TILE_SHADOW);
-        DrawRectangle(px + fw - bevel - thickness, py + bevel, thickness,
-                      fh - bevel * 2, COLOR_TILE_SHADOW);
+        DrawRectangleRoundedLinesEx(rim, 0.16f, 4, 1.5f,
+                                    WithAlpha(COLOR_TILE_HIGHLIGHT,
+                                              size >= 34 ? 0.55f : 0.42f));
     }
 
     if (visual->hovered) {
@@ -1006,10 +1017,10 @@ static void DrawEndOverlay(const Game *game, const BoardLayout *layout)
 {
     const char *title;
     Color title_color;
-    Rectangle scrim;
     Rectangle panel;
+    Rectangle panel_shadow;
     int panel_width;
-    int panel_height = 138;
+    int panel_height = 144;
     int panel_x;
     int panel_y;
     int title_font = 42;
@@ -1028,10 +1039,6 @@ static void DrawEndOverlay(const Game *game, const BoardLayout *layout)
         title_color = COLOR_FLAG;
     }
 
-    scrim = (Rectangle){ (float)layout->x, (float)layout->y,
-                         (float)layout->width, (float)layout->height };
-    DrawRectangleRec(scrim, (Color){ 9, 12, 19, 120 });
-
     panel_width = MinInt(540, layout->width - 28);
     if (panel_width < 300) {
         panel_width = 300;
@@ -1041,8 +1048,12 @@ static void DrawEndOverlay(const Game *game, const BoardLayout *layout)
     panel = (Rectangle){ (float)panel_x, (float)panel_y,
                          (float)panel_width, (float)panel_height };
 
-    DrawRectangleRounded(panel, 0.14f, 10, (Color){ 25, 30, 43, 245 });
-    DrawRectangleLinesEx(panel, 2.0f, title_color);
+    /* 不铺满整个棋盘：只用一张半透明圆角卡片，透过它仍能看清完整雷图。 */
+    panel_shadow = (Rectangle){ panel.x, panel.y + 8.0f,
+                                panel.width, panel.height };
+    DrawRectangleRounded(panel_shadow, 0.16f, 12, (Color){ 4, 6, 12, 110 });
+    DrawRectangleRounded(panel, 0.16f, 12, (Color){ 14, 19, 31, 160 });
+    DrawRectangleRoundedLinesEx(panel, 0.16f, 12, 2.0f, title_color);
 
     title_width = MeasureText(title, title_font);
     max_title_width = panel_width - 32;
@@ -1053,9 +1064,14 @@ static void DrawEndOverlay(const Game *game, const BoardLayout *layout)
         }
     }
 
+    DrawCenteredText(title, panel_x + 2, panel_y + 18, panel_width, 54,
+                     title_font, WithAlpha(COLOR_BOARD_SHADOW, 0.85f));
     DrawCenteredText(title, panel_x, panel_y + 16, panel_width, 54,
                      title_font, title_color);
-    DrawCenteredText("Press R to play again", panel_x, panel_y + 78,
+    DrawCenteredText("Press R or click RESTART", panel_x + 1, panel_y + 83,
+                     panel_width, 34, 20,
+                     WithAlpha(COLOR_BOARD_SHADOW, 0.85f));
+    DrawCenteredText("Press R or click RESTART", panel_x, panel_y + 82,
                      panel_width, 34, 20, COLOR_TEXT);
 }
 
