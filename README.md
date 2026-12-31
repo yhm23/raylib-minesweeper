@@ -2,7 +2,7 @@
 
 C 语言程序设计基础 · 期末项目：使用 **C99** 和 **raylib 6.0** 实现的图形化扫雷游戏。
 
-> **开发中**：本项目按真实开发顺序分多次提交。目前已完成需求与模块设计、`minefield` 棋盘模块（首次点击安全布雷、翻开与空白区扩散、插旗、胜负判定）以及 `game` 模块（三档难度配置、`READY / PLAYING / WON / LOST` 状态机、首点安全布雷接线、计时和最佳用时比较），并配有纯 C 单元测试；后续提交将完成 raylib 界面和最佳用时存档。详细设计见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+> **开发中**：本项目按真实开发顺序分多次提交。目前已完成需求与模块设计、`minefield` 棋盘模块、`game` 模块，以及 raylib 基础界面（自适应居中棋盘、HUD、左键翻开、计时显示与操作提示），并配有纯 C 单元测试。当前版本可用鼠标左键翻开格子、按 `Esc` 退出；后续提交将补齐右键插旗、快捷键、胜负提示和最佳用时存档。详细设计见 [`docs/DESIGN.md`](docs/DESIGN.md)。
 
 ## 构建与测试
 
@@ -30,7 +30,7 @@ ctest --test-dir build --output-on-failure
 ├─ include/game.h          # 难度配置、游戏状态机、计时与最佳用时结构
 ├─ src/minefield.c         # 初始化、安全布雷、翻开扩散、插旗与胜负判定
 ├─ src/game.c              # 难度配置、状态机、首点布雷接线、计时和最佳用时比较
-├─ src/main.c              # raylib 窗口入口（界面开发中，当前为占位画面）
+├─ src/main.c              # raylib 窗口、HUD、棋盘绘制、左键翻开与操作提示
 ├─ tests/test_minefield.c  # minefield 模块单元测试
 ├─ tests/test_game.c       # game 模块单元测试
 ├─ docs/DESIGN.md          # 需求与模块设计文档
