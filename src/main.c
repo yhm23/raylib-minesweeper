@@ -1,9 +1,10 @@
 /* raylib 程序入口与界面层。
- * M6：窗口、居中自适应棋盘、格子绘制、HUD、左键翻开与操作提示。
+ * M7：完整鼠标 / 键盘交互、难度标签、HUD 与胜负提示层。
  * 业务规则全部委托给 game / minefield 模块，界面层只负责输入与绘制。 */
 #include "game.h"
 #include "raylib.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -229,32 +230,68 @@ static void DrawBoard(const Game *game, const BoardLayout *layout)
     }
 }
 
+static Rectangle DifficultyTabRect(int index)
+{
+    static const int TAB_WIDTHS[DIFFICULTY_COUNT] = { 132, 166, 112 };
+    const int gap = 8;
+    int total_width = 0;
+    int x;
+    int i;
+
+    if (index < 0 || index >= (int)DIFFICULTY_COUNT) {
+        return (Rectangle){ 0.0f, 0.0f, 0.0f, 0.0f };
+    }
+
+    for (i = 0; i < (int)DIFFICULTY_COUNT; i++) {
+        total_width += TAB_WIDTHS[i];
+        if (i > 0) {
+            total_width += gap;
+        }
+    }
+
+    x = WINDOW_WIDTH - 32 - total_width;
+    for (i = 0; i < index; i++) {
+        x += TAB_WIDTHS[i] + gap;
+    }
+    return (Rectangle){ (float)x, 23.0f, (float)TAB_WIDTHS[index], 40.0f };
+}
+
 static void DrawHeader(const Game *game)
 {
-    const DifficultyConfig *config = GameDifficultyConfig(game->difficulty);
-    char summary[64];
+    Vector2 mouse = GetMousePosition();
+    int i;
 
     DrawRectangle(32, 24, 6, 34, COLOR_ACCENT);
     DrawText("MINESWEEPER", 50, 23, 32, COLOR_TEXT);
 
-    if (config != NULL) {
-        int summary_width;
-        int badge_width;
-        int badge_x = WINDOW_WIDTH - 32;
-        Rectangle badge;
+    for (i = 0; i < (int)DIFFICULTY_COUNT; i++) {
+        const DifficultyConfig *config = GameDifficultyConfig((Difficulty)i);
+        Rectangle tab = DifficultyTabRect(i);
+        Color fill = COLOR_PANEL;
+        Color border = COLOR_PANEL_EDGE;
+        Color label_color = COLOR_MUTED;
+        char label[40];
 
-        snprintf(summary, sizeof(summary), "%s  |  %d x %d  |  %d mines",
-                 config->name, config->cols, config->rows, config->mines);
-        summary_width = MeasureText(summary, 18);
-        badge_width = summary_width + 50;
-        badge_x -= badge_width;
-        badge = (Rectangle){ (float)badge_x, 23.0f, (float)badge_width, 40.0f };
+        if (config == NULL) {
+            continue;
+        }
 
-        DrawRectangleRounded(badge, 0.35f, 8, COLOR_PANEL);
-        DrawRectangleLinesEx(badge, 1.0f, COLOR_PANEL_EDGE);
-        DrawCircleV((Vector2){ (float)badge_x + 17.0f, 43.0f }, 4.0f,
-                    COLOR_ACCENT);
-        DrawText(summary, badge_x + 29, 34, 18, COLOR_TEXT);
+        if ((int)game->difficulty == i) {
+            fill = COLOR_ACCENT;
+            border = COLOR_ACCENT;
+            label_color = COLOR_BOARD_BACK;
+        } else if (CheckCollisionPointRec(mouse, tab)) {
+            fill = (Color){ 32, 39, 56, 255 };
+            border = COLOR_TILE_SHADOW;
+            label_color = COLOR_TEXT;
+        }
+
+        snprintf(label, sizeof(label), "%d %s", i + 1, config->name);
+        DrawRectangleRounded(tab, 0.32f, 8, fill);
+        DrawRectangleLinesEx(tab, (int)game->difficulty == i ? 2.0f : 1.0f,
+                             border);
+        DrawCenteredText(label, (int)tab.x, (int)tab.y, (int)tab.width,
+                         (int)tab.height, 17, label_color);
     }
 }
 
@@ -309,20 +346,126 @@ static void DrawHud(const Game *game)
 static void DrawFooter(void)
 {
     const char *hint =
-        "Left click: reveal  |  First click is always safe  |  Esc: quit";
+        "Left click: reveal  |  Right click: flag  |  R: restart  |  "
+        "1-3: difficulty  |  Esc: quit";
+    int max_width = WINDOW_WIDTH - 64;
+    int font_size = 18;
+    int hint_width = MeasureText(hint, font_size);
+
+    if (hint_width > max_width && hint_width > 0) {
+        font_size = font_size * max_width / hint_width;
+        if (font_size < 14) {
+            font_size = 14;
+        }
+    }
 
     DrawRectangle(32, 688, WINDOW_WIDTH - 64, 1, COLOR_PANEL_EDGE);
-    DrawCenteredText(hint, 32, 700, WINDOW_WIDTH - 64, 36, 18, COLOR_MUTED);
+    DrawCenteredText(hint, 32, 700, WINDOW_WIDTH - 64, 36, font_size,
+                     COLOR_MUTED);
 }
 
-static void HandleBoardClick(Game *game, const BoardLayout *layout)
+static void DrawEndOverlay(const Game *game, const BoardLayout *layout)
 {
+    const char *title;
+    Color title_color;
+    Rectangle scrim;
+    Rectangle panel;
+    int panel_width;
+    int panel_height = 138;
+    int panel_x;
+    int panel_y;
+    int title_font = 42;
+    int title_width;
+    int max_title_width;
+
+    if (game->status != GAME_STATUS_WON &&
+        game->status != GAME_STATUS_LOST) {
+        return;
+    }
+
+    if (game->status == GAME_STATUS_WON) {
+        title = "YOU WIN!";
+        title_color = COLOR_ACCENT;
+    } else {
+        title = "BOOM! GAME OVER";
+        title_color = COLOR_FLAG;
+    }
+
+    scrim = (Rectangle){ (float)layout->x, (float)layout->y,
+                         (float)layout->width, (float)layout->height };
+    DrawRectangleRec(scrim, (Color){ 9, 12, 19, 120 });
+
+    panel_width = MinInt(540, layout->width - 28);
+    if (panel_width < 300) {
+        panel_width = 300;
+    }
+    panel_x = layout->x + (layout->width - panel_width) / 2;
+    panel_y = layout->y + (layout->height - panel_height) / 2;
+    panel = (Rectangle){ (float)panel_x, (float)panel_y,
+                         (float)panel_width, (float)panel_height };
+
+    DrawRectangleRounded(panel, 0.14f, 10, (Color){ 25, 30, 43, 245 });
+    DrawRectangleLinesEx(panel, 2.0f, title_color);
+
+    title_width = MeasureText(title, title_font);
+    max_title_width = panel_width - 32;
+    if (title_width > max_title_width && title_width > 0) {
+        title_font = title_font * max_title_width / title_width;
+        if (title_font < 24) {
+            title_font = 24;
+        }
+    }
+
+    DrawCenteredText(title, panel_x, panel_y + 16, panel_width, 54,
+                     title_font, title_color);
+    DrawCenteredText("Press R to play again", panel_x, panel_y + 78,
+                     panel_width, 34, 20, COLOR_TEXT);
+}
+
+static void HandleKeyboardInput(Game *game)
+{
+    if (IsKeyPressed(KEY_R)) {
+        GameRestart(game);
+        return;
+    }
+    if (IsKeyPressed(KEY_ONE)) {
+        (void)GameSetDifficulty(game, DIFFICULTY_BEGINNER);
+    } else if (IsKeyPressed(KEY_TWO)) {
+        (void)GameSetDifficulty(game, DIFFICULTY_INTERMEDIATE);
+    } else if (IsKeyPressed(KEY_THREE)) {
+        (void)GameSetDifficulty(game, DIFFICULTY_EXPERT);
+    }
+}
+
+static void HandleDifficultyClick(Game *game)
+{
+    Vector2 mouse;
+    int i;
+
+    if (!IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        return;
+    }
+
+    mouse = GetMousePosition();
+    for (i = 0; i < (int)DIFFICULTY_COUNT; i++) {
+        if (CheckCollisionPointRec(mouse, DifficultyTabRect(i))) {
+            (void)GameSetDifficulty(game, (Difficulty)i);
+            return;
+        }
+    }
+}
+
+static void HandleBoardInput(Game *game, const BoardLayout *layout)
+{
+    bool left_pressed;
+    bool right_pressed;
     Vector2 mouse;
     int col;
     int row;
 
-    if (layout->tile_size <= 0 ||
-        !IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+    left_pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    right_pressed = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
+    if (layout->tile_size <= 0 || (!left_pressed && !right_pressed)) {
         return;
     }
 
@@ -337,7 +480,11 @@ static void HandleBoardClick(Game *game, const BoardLayout *layout)
                 (float)layout->tile_size);
     row = (int)((mouse.y - (float)layout->y) /
                 (float)layout->tile_size);
-    (void)GameRevealCell(game, row, col);
+    if (left_pressed) {
+        (void)GameRevealCell(game, row, col);
+    } else if (right_pressed) {
+        (void)GameToggleFlag(game, row, col);
+    }
 }
 
 int main(void)
@@ -354,9 +501,12 @@ int main(void)
     SetExitKey(KEY_ESCAPE);
 
     while (!WindowShouldClose()) {
-        BoardLayout layout = CalculateBoardLayout(&game.board);
+        BoardLayout layout;
 
-        HandleBoardClick(&game, &layout);
+        HandleKeyboardInput(&game);
+        HandleDifficultyClick(&game);
+        layout = CalculateBoardLayout(&game.board);
+        HandleBoardInput(&game, &layout);
         GameUpdate(&game, (double)GetFrameTime());
 
         BeginDrawing();
@@ -364,6 +514,7 @@ int main(void)
         DrawHeader(&game);
         DrawHud(&game);
         DrawBoard(&game, &layout);
+        DrawEndOverlay(&game, &layout);
         DrawFooter();
         EndDrawing();
     }
