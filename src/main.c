@@ -1,6 +1,6 @@
 /* raylib 程序入口与界面层。
- * M12：在 M10/M11 的交互与动画基础上打磨视觉：柔和的未翻开格边缘、
- * 斜刺地雷、圆润旗座、数字阴影、交替底纹与半透明圆角终局卡片；
+ * M13：在 M10-M12 的交互与视觉基础上，加入终局用时 / NEW BEST 提示、
+ * PLAY AGAIN 按钮、负雷数红色提醒、动态鼠标光标与终局卡片弹出动画；
  * 所有界面状态都只保存在界面层，纯 C 模块和单元测试不受影响。 */
 #include "game.h"
 #include "raylib.h"
@@ -24,6 +24,7 @@
 #define FLAG_BOUNCE_DURATION 0.12f
 #define SHAKE_DURATION 0.20f
 #define EXPLOSION_RING_DURATION 0.55f
+#define END_OVERLAY_DURATION 0.18f
 
 /* 最佳用时存档文件路径：相对仓库根目录，所以要在仓库根目录启动程序。 */
 #define BEST_TIMES_PATH "data/best_times.txt"
@@ -77,7 +78,8 @@ typedef enum UiControl {
     UI_CONTROL_REVEAL,
     UI_CONTROL_CHORD,
     UI_CONTROL_DIFFICULTY,
-    UI_CONTROL_RESTART
+    UI_CONTROL_RESTART,
+    UI_CONTROL_PLAY_AGAIN
 } UiControl;
 
 typedef struct UiState {
@@ -87,6 +89,7 @@ typedef struct UiState {
     int press_col;
     int press_index;
     bool chord_preview_active;
+    bool is_new_best;
 
     /* 全部动画只保存在界面层，不写入 game / minefield 的状态。 */
     float reveal_delay[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
@@ -94,6 +97,7 @@ typedef struct UiState {
     float flag_anim[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
     float shake_timer;
     float explosion_timer;
+    float end_overlay_timer;
     int exploded_row;
     int exploded_col;
 } UiState;
@@ -229,6 +233,12 @@ static void UpdateUiAnimations(UiState *ui, float delta_seconds)
         ui->explosion_timer -= delta_seconds;
         if (ui->explosion_timer < 0.0f) {
             ui->explosion_timer = 0.0f;
+        }
+    }
+    if (ui->end_overlay_timer > 0.0f) {
+        ui->end_overlay_timer -= delta_seconds;
+        if (ui->end_overlay_timer < 0.0f) {
+            ui->end_overlay_timer = 0.0f;
         }
     }
 }
@@ -653,15 +663,25 @@ static bool RevealAtCell(Game *game, UiState *ui, int row, int col)
     bool was_revealed[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
     RevealOutcome outcome;
 
+    bool best_time_updated;
+
     CaptureRevealSnapshot(&game->board, was_revealed);
     outcome = GameRevealCell(game, row, col);
     if (outcome == REVEAL_OUTCOME_MINE) {
         TriggerExplosion(ui, row, col);
     }
     AnimateNewReveals(ui, game, was_revealed, row, col);
-    return outcome == REVEAL_OUTCOME_SAFE &&
-           game->status == GAME_STATUS_WON &&
-           game->best_seconds[difficulty_index] != previous_best;
+    best_time_updated = outcome == REVEAL_OUTCOME_SAFE &&
+                        game->status == GAME_STATUS_WON &&
+                        game->best_seconds[difficulty_index] !=
+                            previous_best;
+    if (best_time_updated) {
+        ui->is_new_best = true;
+    }
+    if (IsTerminalStatus(game)) {
+        ui->end_overlay_timer = END_OVERLAY_DURATION;
+    }
+    return best_time_updated;
 }
 
 static bool ChordAtCell(Game *game, UiState *ui, int row, int col)
@@ -694,11 +714,19 @@ static bool ChordAtCell(Game *game, UiState *ui, int row, int col)
             if (outcome == REVEAL_OUTCOME_MINE) {
                 TriggerExplosion(ui, next_row, next_col);
                 AnimateNewReveals(ui, game, was_revealed, row, col);
+                ui->end_overlay_timer = END_OVERLAY_DURATION;
                 return false;
             }
             if (game->status == GAME_STATUS_WON) {
+                bool best_time_updated =
+                    game->best_seconds[difficulty_index] != previous_best;
+
                 AnimateNewReveals(ui, game, was_revealed, row, col);
-                return game->best_seconds[difficulty_index] != previous_best;
+                if (best_time_updated) {
+                    ui->is_new_best = true;
+                }
+                ui->end_overlay_timer = END_OVERLAY_DURATION;
+                return best_time_updated;
             }
         }
     }
@@ -830,6 +858,38 @@ static Rectangle RestartButtonRect(void)
                         108.0f, 42.0f };
 }
 
+static Rectangle EndOverlayPanelRect(const BoardLayout *layout)
+{
+    int panel_width = MinInt(540, layout->width - 28);
+    int panel_height = 184;
+    int panel_x;
+    int panel_y;
+
+    if (panel_width < 300) {
+        panel_width = 300;
+    }
+    panel_x = layout->x + (layout->width - panel_width) / 2;
+    panel_y = layout->y + (layout->height - panel_height) / 2;
+    return (Rectangle){ (float)panel_x, (float)panel_y,
+                        (float)panel_width, (float)panel_height };
+}
+
+static Rectangle PlayAgainButtonRect(const BoardLayout *layout)
+{
+    Rectangle panel = EndOverlayPanelRect(layout);
+    int button_width = MinInt(216, (int)panel.width - 64);
+
+    if (button_width < 140) {
+        button_width = 140;
+    }
+    return (Rectangle){
+        panel.x + (panel.width - (float)button_width) * 0.5f,
+        panel.y + 110.0f,
+        (float)button_width,
+        42.0f
+    };
+}
+
 static Rectangle DifficultyTabRect(int index)
 {
     static const int TAB_WIDTHS[DIFFICULTY_COUNT] = { 144, 168, 124 };
@@ -954,11 +1014,12 @@ static double CurrentBestTime(const Game *game)
     return game->best_seconds[index];
 }
 
-static void DrawHud(const Game *game)
+static void DrawHud(const Game *game, const UiState *ui)
 {
     static const char *LABELS[4] = { "MINES", "FLAGS", "TIME", "BEST" };
     char values[4][24];
     double best = CurrentBestTime(game);
+    int remaining = BoardRemainingMines(&game->board);
     int gap = 12;
     int start_x = 32;
     int top = 78;
@@ -966,8 +1027,7 @@ static void DrawHud(const Game *game)
     int card_width = (WINDOW_WIDTH - start_x * 2 - gap * 3) / 4;
     int i;
 
-    snprintf(values[0], sizeof(values[0]), "%d",
-             BoardRemainingMines(&game->board));
+    snprintf(values[0], sizeof(values[0]), "%d", remaining);
     snprintf(values[1], sizeof(values[1]), "%d",
              game->board.flagged_count);
     snprintf(values[2], sizeof(values[2]), "%.1fs", game->elapsed_seconds);
@@ -981,9 +1041,16 @@ static void DrawHud(const Game *game)
         int x = start_x + i * (card_width + gap);
         Rectangle card = { (float)x, (float)top, (float)card_width,
                            (float)height };
-        Color value_color = (i == 2 && game->status == GAME_STATUS_PLAYING)
-                                ? COLOR_ACCENT
-                                : COLOR_TEXT;
+        Color value_color = COLOR_TEXT;
+
+        if (i == 0 && remaining < 0) {
+            value_color = COLOR_FLAG;
+        } else if (i == 2 && game->status == GAME_STATUS_PLAYING) {
+            value_color = COLOR_ACCENT;
+        } else if (i == 3 && game->status == GAME_STATUS_WON &&
+                   ui->is_new_best) {
+            value_color = COLOR_ACCENT;
+        }
 
         DrawRectangleRounded(card, 0.18f, 8, COLOR_PANEL);
         DrawRectangleLinesEx(card, 1.0f, COLOR_PANEL_EDGE);
@@ -1013,19 +1080,28 @@ static void DrawFooter(void)
                      COLOR_MUTED);
 }
 
-static void DrawEndOverlay(const Game *game, const BoardLayout *layout)
+static void DrawEndOverlay(const Game *game, const UiState *ui,
+                           const BoardLayout *layout)
 {
     const char *title;
+    char detail[40];
     Color title_color;
+    Color detail_color;
+    Rectangle base_panel;
     Rectangle panel;
     Rectangle panel_shadow;
-    int panel_width;
-    int panel_height = 144;
-    int panel_x;
-    int panel_y;
+    Rectangle button_base;
+    Rectangle button;
+    Vector2 mouse = GetMousePosition();
+    float progress;
+    float eased;
+    float scale;
+    float alpha;
     int title_font = 42;
     int title_width;
     int max_title_width;
+    int detail_font;
+    int button_font;
 
     if (!IsTerminalStatus(game)) {
         return;
@@ -1034,45 +1110,103 @@ static void DrawEndOverlay(const Game *game, const BoardLayout *layout)
     if (game->status == GAME_STATUS_WON) {
         title = "YOU WIN!";
         title_color = COLOR_ACCENT;
+        if (ui->is_new_best) {
+            snprintf(detail, sizeof(detail), "NEW BEST! %.1fs",
+                     game->elapsed_seconds);
+            detail_color = COLOR_ACCENT;
+        } else {
+            snprintf(detail, sizeof(detail), "TIME %.1fs",
+                     game->elapsed_seconds);
+            detail_color = COLOR_TEXT;
+        }
     } else {
         title = "BOOM! GAME OVER";
         title_color = COLOR_FLAG;
+        snprintf(detail, sizeof(detail), "TIME %.1fs",
+                 game->elapsed_seconds);
+        detail_color = COLOR_TEXT;
     }
 
-    panel_width = MinInt(540, layout->width - 28);
-    if (panel_width < 300) {
-        panel_width = 300;
-    }
-    panel_x = layout->x + (layout->width - panel_width) / 2;
-    panel_y = layout->y + (layout->height - panel_height) / 2;
-    panel = (Rectangle){ (float)panel_x, (float)panel_y,
-                         (float)panel_width, (float)panel_height };
+    base_panel = EndOverlayPanelRect(layout);
+    progress = 1.0f -
+               Clamp01(ui->end_overlay_timer / END_OVERLAY_DURATION);
+    eased = EaseOutCubic(progress);
+    scale = 0.92f + 0.08f * eased;
+    alpha = eased;
+    panel = ScaleRect(base_panel, scale);
 
     /* 不铺满整个棋盘：只用一张半透明圆角卡片，透过它仍能看清完整雷图。 */
-    panel_shadow = (Rectangle){ panel.x, panel.y + 8.0f,
+    panel_shadow = (Rectangle){ panel.x, panel.y + 8.0f * scale,
                                 panel.width, panel.height };
-    DrawRectangleRounded(panel_shadow, 0.16f, 12, (Color){ 4, 6, 12, 110 });
-    DrawRectangleRounded(panel, 0.16f, 12, (Color){ 14, 19, 31, 160 });
-    DrawRectangleRoundedLinesEx(panel, 0.16f, 12, 2.0f, title_color);
+    DrawRectangleRounded(panel_shadow, 0.16f, 12,
+                         WithAlpha((Color){ 4, 6, 12, 110 }, alpha));
+    DrawRectangleRounded(panel, 0.16f, 12,
+                         WithAlpha((Color){ 14, 19, 31, 160 }, alpha));
+    DrawRectangleRoundedLinesEx(panel, 0.16f, 12, 2.0f,
+                                WithAlpha(title_color, alpha));
 
     title_width = MeasureText(title, title_font);
-    max_title_width = panel_width - 32;
+    max_title_width = (int)panel.width - 32;
     if (title_width > max_title_width && title_width > 0) {
         title_font = title_font * max_title_width / title_width;
         if (title_font < 24) {
             title_font = 24;
         }
     }
+    title_font = MaxInt(24, (int)((float)title_font * scale));
 
-    DrawCenteredText(title, panel_x + 2, panel_y + 18, panel_width, 54,
-                     title_font, WithAlpha(COLOR_BOARD_SHADOW, 0.85f));
-    DrawCenteredText(title, panel_x, panel_y + 16, panel_width, 54,
-                     title_font, title_color);
-    DrawCenteredText("Press R or click RESTART", panel_x + 1, panel_y + 83,
-                     panel_width, 34, 20,
-                     WithAlpha(COLOR_BOARD_SHADOW, 0.85f));
-    DrawCenteredText("Press R or click RESTART", panel_x, panel_y + 82,
-                     panel_width, 34, 20, COLOR_TEXT);
+    {
+        int title_y = (int)(panel.y + 12.0f * scale);
+        int title_h = MaxInt(title_font, (int)(48.0f * scale));
+
+        DrawCenteredText(title, (int)panel.x + 2, title_y + 2,
+                         (int)panel.width, title_h, title_font,
+                         WithAlpha(COLOR_BOARD_SHADOW, alpha * 0.85f));
+        DrawCenteredText(title, (int)panel.x, title_y,
+                         (int)panel.width, title_h, title_font,
+                         WithAlpha(title_color, alpha));
+    }
+
+    detail_font = MaxInt(14, (int)(20.0f * scale));
+    {
+        int detail_y = (int)(panel.y + 64.0f * scale);
+        int detail_h = MaxInt(detail_font, (int)(30.0f * scale));
+
+        DrawCenteredText(detail, (int)panel.x + 1, detail_y + 1,
+                         (int)panel.width, detail_h, detail_font,
+                         WithAlpha(COLOR_BOARD_SHADOW, alpha * 0.80f));
+        DrawCenteredText(detail, (int)panel.x, detail_y,
+                         (int)panel.width, detail_h, detail_font,
+                         WithAlpha(detail_color, alpha));
+    }
+
+    button_base = PlayAgainButtonRect(layout);
+    button = ScaleRect(button_base, scale);
+    {
+        bool hovered = CheckCollisionPointRec(mouse, button_base);
+        bool pressed = ui->press_control == UI_CONTROL_PLAY_AGAIN &&
+                       IsMouseButtonDown(ui->press_button) && hovered;
+        Rectangle face = button;
+        Color fill = hovered ? COLOR_ACCENT : (Color){ 34, 43, 62, 240 };
+        Color border = COLOR_ACCENT;
+        Color label_color = hovered ? COLOR_BOARD_BACK : COLOR_ACCENT;
+
+        if (pressed) {
+            face.x += scale;
+            face.y += scale;
+            face.width -= 2.0f * scale;
+            face.height -= 2.0f * scale;
+            fill = ShadeColor(fill, 0.86f);
+        }
+
+        button_font = MaxInt(13, (int)(16.0f * scale));
+        DrawRectangleRounded(face, 0.32f, 8, WithAlpha(fill, alpha));
+        DrawRectangleRoundedLinesEx(face, 0.32f, 8, 2.0f,
+                                    WithAlpha(border, alpha));
+        DrawCenteredText("PLAY AGAIN", (int)face.x, (int)face.y,
+                         (int)face.width, (int)face.height, button_font,
+                         WithAlpha(label_color, alpha));
+    }
 }
 
 static void HandleKeyboardInput(Game *game, UiState *ui)
@@ -1094,6 +1228,43 @@ static void HandleKeyboardInput(Game *game, UiState *ui)
         if (GameSetDifficulty(game, DIFFICULTY_EXPERT)) {
             ResetUi(ui);
         }
+    }
+}
+
+static bool IsHandCursorTarget(const Game *game, const BoardLayout *layout,
+                               Vector2 mouse)
+{
+    int i;
+    int row = -1;
+    int col = -1;
+
+    for (i = 0; i < (int)DIFFICULTY_COUNT; i++) {
+        if (CheckCollisionPointRec(mouse, DifficultyTabRect(i))) {
+            return true;
+        }
+    }
+    if (CheckCollisionPointRec(mouse, RestartButtonRect())) {
+        return true;
+    }
+    if (IsTerminalStatus(game)) {
+        return CheckCollisionPointRec(mouse, PlayAgainButtonRect(layout));
+    }
+    if (!MouseToCell(layout, mouse, &row, &col)) {
+        return false;
+    }
+    return CanChordAt(game, row, col) || CanRevealCellAt(game, row, col);
+}
+
+static void UpdateMouseCursor(const Game *game, const BoardLayout *layout)
+{
+    static int active_cursor = -1;
+    int desired_cursor = IsHandCursorTarget(game, layout, GetMousePosition())
+                             ? MOUSE_CURSOR_POINTING_HAND
+                             : MOUSE_CURSOR_DEFAULT;
+
+    if (desired_cursor != active_cursor) {
+        SetMouseCursor(desired_cursor);
+        active_cursor = desired_cursor;
     }
 }
 
@@ -1132,6 +1303,12 @@ static bool HandleMouseInput(Game *game, UiState *ui,
             if (ui->press_control == UI_CONTROL_NONE &&
                 CheckCollisionPointRec(mouse, RestartButtonRect())) {
                 ui->press_control = UI_CONTROL_RESTART;
+                ui->press_button = MOUSE_BUTTON_LEFT;
+            }
+            if (ui->press_control == UI_CONTROL_NONE &&
+                IsTerminalStatus(game) &&
+                CheckCollisionPointRec(mouse, PlayAgainButtonRect(layout))) {
+                ui->press_control = UI_CONTROL_PLAY_AGAIN;
                 ui->press_button = MOUSE_BUTTON_LEFT;
             }
             if (ui->press_control == UI_CONTROL_NONE &&
@@ -1182,6 +1359,15 @@ static bool HandleMouseInput(Game *game, UiState *ui,
             break;
         case UI_CONTROL_RESTART:
             if (CheckCollisionPointRec(mouse, RestartButtonRect())) {
+                GameRestart(game);
+                ResetUi(ui);
+            } else {
+                ClearPress(ui);
+            }
+            break;
+        case UI_CONTROL_PLAY_AGAIN:
+            if (IsTerminalStatus(game) &&
+                CheckCollisionPointRec(mouse, PlayAgainButtonRect(layout))) {
                 GameRestart(game);
                 ResetUi(ui);
             } else {
@@ -1246,6 +1432,7 @@ int main(void)
         HandleKeyboardInput(&game, &ui);
         layout = CalculateBoardLayout(&game.board);
         best_time_updated = HandleMouseInput(&game, &ui, &layout);
+        UpdateMouseCursor(&game, &layout);
         GameUpdate(&game, (double)frame_dt);
         UpdateUiAnimations(&ui, frame_dt);
         if (best_time_updated) {
@@ -1255,9 +1442,9 @@ int main(void)
         BeginDrawing();
         ClearBackground(COLOR_BACKGROUND);
         DrawHeader(&game, &ui);
-        DrawHud(&game);
+        DrawHud(&game, &ui);
         DrawBoard(&game, &ui, &layout);
-        DrawEndOverlay(&game, &layout);
+        DrawEndOverlay(&game, &ui, &layout);
         DrawFooter();
         EndDrawing();
     }
