@@ -45,6 +45,7 @@ add_executable(c_final_project
     src/main.c
     src/minefield.c
     src/game.c
+    src/score.c
 )
 
 # include/ 加入头文件搜索路径，main.c 才能写 #include "minefield.h"。
@@ -78,4 +79,12 @@ if(BUILD_TESTING)
         target_compile_options(game_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME game_logic COMMAND game_tests)
+
+    # score 存档读写测试（只链接纯 C 的 score，不依赖 raylib）。
+    add_executable(score_tests tests/test_score.c src/score.c)
+    target_include_directories(score_tests PRIVATE "${CMAKE_SOURCE_DIR}/include")
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(score_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME score_storage COMMAND score_tests)
 endif()

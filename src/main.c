@@ -1,8 +1,11 @@
 /* raylib 程序入口与界面层。
- * M7：完整鼠标 / 键盘交互、难度标签、HUD 与胜负提示层。
- * 业务规则全部委托给 game / minefield 模块，界面层只负责输入与绘制。 */
+ * M8：在完整鼠标 / 键盘交互之上接入最佳用时存档：启动时从 data/best_times.txt
+ * 读取三个难度的历史纪录，胜利且刷新纪录时写回文件；文件缺失或损坏时
+ * 按“暂无纪录”继续游戏，写盘失败也不会崩溃。
+ * 业务规则全部委托给 game / minefield / score 模块，界面层只负责输入与绘制。 */
 #include "game.h"
 #include "raylib.h"
+#include "score.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -15,6 +18,9 @@
 #define BOARD_AREA_WIDTH 920
 #define BOARD_AREA_HEIGHT 508
 #define BOARD_MAX_TILE_SIZE 44
+
+/* 最佳用时存档文件路径：相对仓库根目录，所以要在仓库根目录启动程序。 */
+#define BEST_TIMES_PATH "data/best_times.txt"
 
 static const Color COLOR_BACKGROUND = { 14, 17, 25, 255 };
 static const Color COLOR_PANEL = { 25, 30, 43, 255 };
@@ -455,25 +461,28 @@ static void HandleDifficultyClick(Game *game)
     }
 }
 
-static void HandleBoardInput(Game *game, const BoardLayout *layout)
+static bool HandleBoardInput(Game *game, const BoardLayout *layout)
 {
     bool left_pressed;
     bool right_pressed;
     Vector2 mouse;
     int col;
     int row;
+    int difficulty_index;
+    double previous_best;
+    RevealOutcome outcome;
 
     left_pressed = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     right_pressed = IsMouseButtonPressed(MOUSE_BUTTON_RIGHT);
     if (layout->tile_size <= 0 || (!left_pressed && !right_pressed)) {
-        return;
+        return false;
     }
 
     mouse = GetMousePosition();
     if (mouse.x < (float)layout->x || mouse.y < (float)layout->y ||
         mouse.x >= (float)(layout->x + layout->width) ||
         mouse.y >= (float)(layout->y + layout->height)) {
-        return;
+        return false;
     }
 
     col = (int)((mouse.x - (float)layout->x) /
@@ -481,10 +490,20 @@ static void HandleBoardInput(Game *game, const BoardLayout *layout)
     row = (int)((mouse.y - (float)layout->y) /
                 (float)layout->tile_size);
     if (left_pressed) {
-        (void)GameRevealCell(game, row, col);
+        /* GameRevealCell 胜利时会比较并更新最佳用时，
+         * 比较前后两个值就知道这一下是不是刷新了纪录。 */
+        difficulty_index = (int)game->difficulty;
+        previous_best = game->best_seconds[difficulty_index];
+        outcome = GameRevealCell(game, row, col);
+        if (outcome == REVEAL_OUTCOME_SAFE &&
+            game->status == GAME_STATUS_WON &&
+            game->best_seconds[difficulty_index] != previous_best) {
+            return true;
+        }
     } else if (right_pressed) {
         (void)GameToggleFlag(game, row, col);
     }
+    return false;
 }
 
 int main(void)
@@ -494,6 +513,9 @@ int main(void)
     Game game;
 
     GameInit(&game, DIFFICULTY_BEGINNER, (unsigned int)time(NULL));
+    /* 启动时读回三个难度的历史最佳用时；文件不存在或内容损坏时保持全 0，
+     * 界面上 BEST 显示 "--"，其余功能不受影响。 */
+    (void)LoadBestTimes(BEST_TIMES_PATH, game.best_seconds);
 
     InitWindow(screen_width, screen_height,
                "C Programming Final Project - Minesweeper");
@@ -502,12 +524,18 @@ int main(void)
 
     while (!WindowShouldClose()) {
         BoardLayout layout;
+        bool best_time_updated;
 
         HandleKeyboardInput(&game);
         HandleDifficultyClick(&game);
         layout = CalculateBoardLayout(&game.board);
-        HandleBoardInput(&game, &layout);
+        best_time_updated = HandleBoardInput(&game, &layout);
         GameUpdate(&game, (double)GetFrameTime());
+        if (best_time_updated) {
+            /* 写盘失败（例如 data/ 目录不存在）只忽略返回值：新纪录已经
+             * 保存在 game.best_seconds 里，本局内照常生效，也不会崩溃。 */
+            (void)SaveBestTimes(BEST_TIMES_PATH, game.best_seconds);
+        }
 
         BeginDrawing();
         ClearBackground(COLOR_BACKGROUND);
