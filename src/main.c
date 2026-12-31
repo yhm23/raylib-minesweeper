@@ -1,7 +1,7 @@
 /* raylib 程序入口与界面层。
- * M10：在界面层加入悬停/按下反馈、按下后松手翻开、和弦翻开、
- * 可点击难度标签与 RESTART 按钮，并限制单帧时间增量。
- * 所有游戏规则仍委托给 game / minefield / score 模块，纯 C 模块不依赖 raylib。 */
+ * M11：在 M10 的交互基础上加入翻开涟漪、旗子弹跳、踩雷抖动与扩散圆环、
+ * 点炸地雷高亮和错误旗叉号；所有动画状态都只保存在界面层，
+ * 纯 C 模块和单元测试不受影响。 */
 #include "game.h"
 #include "raylib.h"
 #include "score.h"
@@ -19,6 +19,11 @@
 #define BOARD_AREA_HEIGHT 508
 #define BOARD_MAX_TILE_SIZE 44
 #define MAX_FRAME_DELTA 0.1f
+#define REVEAL_STEP_DELAY 0.018f
+#define REVEAL_TILE_DURATION 0.16f
+#define FLAG_BOUNCE_DURATION 0.12f
+#define SHAKE_DURATION 0.20f
+#define EXPLOSION_RING_DURATION 0.55f
 
 /* 最佳用时存档文件路径：相对仓库根目录，所以要在仓库根目录启动程序。 */
 #define BEST_TIMES_PATH "data/best_times.txt"
@@ -43,6 +48,8 @@ static const Color COLOR_MINE_GLINT = { 245, 223, 198, 255 };
 static const Color COLOR_FLAG = { 238, 79, 87, 255 };
 static const Color COLOR_FLAG_DARK = { 117, 37, 48, 255 };
 static const Color COLOR_CHORD_PREVIEW = { 222, 205, 158, 255 };
+static const Color COLOR_TILE_EXPLODED = { 220, 63, 73, 255 };
+static const Color COLOR_TILE_WRONG_FLAG = { 164, 94, 103, 255 };
 
 /* 棋盘在窗口中的像素布局，全部由棋盘尺寸计算得出。 */
 typedef struct BoardLayout {
@@ -52,6 +59,17 @@ typedef struct BoardLayout {
     int width;
     int height;
 } BoardLayout;
+
+/* 单个格子的临时视觉状态，绘制函数无需了解动画计时细节。 */
+typedef struct CellVisual {
+    bool hovered;
+    bool pressed;
+    bool chord_preview;
+    bool exploded;
+    bool wrong_flag;
+    float reveal_progress;
+    float flag_scale;
+} CellVisual;
 
 /* 鼠标左键 / 中键按下后暂时记录的目标；松手仍在原目标内才执行。 */
 typedef enum UiControl {
@@ -69,6 +87,15 @@ typedef struct UiState {
     int press_col;
     int press_index;
     bool chord_preview_active;
+
+    /* 全部动画只保存在界面层，不写入 game / minefield 的状态。 */
+    float reveal_delay[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
+    float reveal_anim[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
+    float flag_anim[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
+    float shake_timer;
+    float explosion_timer;
+    int exploded_row;
+    int exploded_col;
 } UiState;
 
 static int MinInt(int a, int b)
@@ -76,9 +103,50 @@ static int MinInt(int a, int b)
     return a < b ? a : b;
 }
 
+static int MaxInt(int a, int b)
+{
+    return a > b ? a : b;
+}
+
 static int AbsInt(int value)
 {
     return value < 0 ? -value : value;
+}
+
+static float Clamp01(float value)
+{
+    if (value < 0.0f) {
+        return 0.0f;
+    }
+    if (value > 1.0f) {
+        return 1.0f;
+    }
+    return value;
+}
+
+static Color WithAlpha(Color color, float alpha)
+{
+    color.a = (unsigned char)((float)color.a * Clamp01(alpha));
+    return color;
+}
+
+static float EaseOutCubic(float progress)
+{
+    float inverse = 1.0f - Clamp01(progress);
+    return 1.0f - inverse * inverse * inverse;
+}
+
+static Rectangle ScaleRect(Rectangle rect, float scale)
+{
+    Rectangle scaled;
+    float width = rect.width * scale;
+    float height = rect.height * scale;
+
+    scaled.x = rect.x + (rect.width - width) * 0.5f;
+    scaled.y = rect.y + (rect.height - height) * 0.5f;
+    scaled.width = width;
+    scaled.height = height;
+    return scaled;
 }
 
 static Color ShadeColor(Color color, float factor)
@@ -96,8 +164,72 @@ static Color ShadeColor(Color color, float factor)
 
 static void ResetUi(UiState *ui)
 {
-    if (ui != NULL) {
-        memset(ui, 0, sizeof(*ui));
+    int row;
+    int col;
+
+    if (ui == NULL) {
+        return;
+    }
+    memset(ui, 0, sizeof(*ui));
+    ui->press_row = -1;
+    ui->press_col = -1;
+    ui->press_index = -1;
+    ui->exploded_row = -1;
+    ui->exploded_col = -1;
+    for (row = 0; row < MINEFIELD_MAX_ROWS; row++) {
+        for (col = 0; col < MINEFIELD_MAX_COLS; col++) {
+            ui->reveal_anim[row][col] = 1.0f;
+        }
+    }
+}
+
+static void UpdateUiAnimations(UiState *ui, float delta_seconds)
+{
+    int row;
+    int col;
+
+    if (ui == NULL || delta_seconds <= 0.0f) {
+        return;
+    }
+
+    for (row = 0; row < MINEFIELD_MAX_ROWS; row++) {
+        for (col = 0; col < MINEFIELD_MAX_COLS; col++) {
+            if (ui->flag_anim[row][col] > 0.0f) {
+                ui->flag_anim[row][col] -= delta_seconds;
+                if (ui->flag_anim[row][col] < 0.0f) {
+                    ui->flag_anim[row][col] = 0.0f;
+                }
+            }
+            if (ui->reveal_delay[row][col] > 0.0f) {
+                ui->reveal_delay[row][col] -= delta_seconds;
+                if (ui->reveal_delay[row][col] < 0.0f) {
+                    float overflow = -ui->reveal_delay[row][col];
+                    ui->reveal_delay[row][col] = 0.0f;
+                    ui->reveal_anim[row][col] +=
+                        overflow / REVEAL_TILE_DURATION;
+                    ui->reveal_anim[row][col] =
+                        Clamp01(ui->reveal_anim[row][col]);
+                }
+            } else if (ui->reveal_anim[row][col] < 1.0f) {
+                ui->reveal_anim[row][col] +=
+                    delta_seconds / REVEAL_TILE_DURATION;
+                ui->reveal_anim[row][col] =
+                    Clamp01(ui->reveal_anim[row][col]);
+            }
+        }
+    }
+
+    if (ui->shake_timer > 0.0f) {
+        ui->shake_timer -= delta_seconds;
+        if (ui->shake_timer < 0.0f) {
+            ui->shake_timer = 0.0f;
+        }
+    }
+    if (ui->explosion_timer > 0.0f) {
+        ui->explosion_timer -= delta_seconds;
+        if (ui->explosion_timer < 0.0f) {
+            ui->explosion_timer = 0.0f;
+        }
     }
 }
 
@@ -215,7 +347,7 @@ static void DrawFlagIcon(Rectangle tile)
                   (int)(tile.width * 0.46f), 4, COLOR_FLAG_DARK);
 }
 
-static void DrawMineIcon(Rectangle tile)
+static void DrawMineIcon(Rectangle tile, float alpha)
 {
     float center_x = tile.x + tile.width * 0.5f;
     float center_y = tile.y + tile.height * 0.5f;
@@ -223,23 +355,43 @@ static void DrawMineIcon(Rectangle tile)
     float spike = radius * 1.38f;
     Vector2 center = { center_x, center_y };
     Vector2 glint = { center_x - radius * 0.30f, center_y - radius * 0.30f };
+    Color mine_color = WithAlpha(COLOR_MINE, alpha);
+    Color glint_color = WithAlpha(COLOR_MINE_GLINT, alpha);
 
     DrawRectangle((int)(center_x - spike), (int)center_y - 1,
-                  (int)(spike * 2.0f), 3, COLOR_MINE);
+                  (int)(spike * 2.0f), 3, mine_color);
     DrawRectangle((int)center_x - 1, (int)(center_y - spike), 3,
-                  (int)(spike * 2.0f), COLOR_MINE);
-    DrawCircleV(center, radius, COLOR_MINE);
-    DrawCircleV(glint, radius * 0.24f, COLOR_MINE_GLINT);
+                  (int)(spike * 2.0f), mine_color);
+    DrawCircleV(center, radius, mine_color);
+    DrawCircleV(glint, radius * 0.24f, glint_color);
 }
 
-static void DrawCell(const Cell *cell, Rectangle tile, bool hovered,
-                     bool pressed, bool chord_preview)
+static void DrawWrongFlagCross(Rectangle tile, float alpha)
+{
+    float margin = tile.width * 0.24f;
+    float thickness = MaxInt(2, (int)(tile.width * 0.075f));
+    Vector2 first = { tile.x + margin, tile.y + margin };
+    Vector2 second = { tile.x + tile.width - margin,
+                       tile.y + tile.height - margin };
+    Vector2 third = { tile.x + tile.width - margin, tile.y + margin };
+    Vector2 fourth = { tile.x + margin, tile.y + tile.height - margin };
+    Color shadow = WithAlpha(COLOR_BOARD_SHADOW, alpha * 0.70f);
+    Color mark = WithAlpha(COLOR_TEXT, alpha);
+
+    DrawLineEx(first, second, thickness + 2.0f, shadow);
+    DrawLineEx(third, fourth, thickness + 2.0f, shadow);
+    DrawLineEx(first, second, thickness, mark);
+    DrawLineEx(third, fourth, thickness, mark);
+}
+
+static void DrawCell(const Cell *cell, Rectangle tile, bool alternate,
+                     const CellVisual *visual)
 {
     Rectangle face = { tile.x + 1.0f, tile.y + 1.0f,
                        tile.width - 2.0f, tile.height - 2.0f };
     int size = (int)tile.width;
 
-    if (pressed) {
+    if (visual->pressed) {
         face.x += 1.0f;
         face.y += 1.0f;
         face.width -= 2.0f;
@@ -247,19 +399,42 @@ static void DrawCell(const Cell *cell, Rectangle tile, bool hovered,
     }
 
     if (cell->revealed) {
-        Color base_color = cell->has_mine ? COLOR_TILE_MINE
-                                          : COLOR_TILE_REVEALED;
+        float progress = Clamp01(visual->reveal_progress);
+        float eased = EaseOutCubic(progress);
+        float scale = 0.72f + 0.28f * eased;
+        float alpha = 0.18f + 0.82f * progress;
+        Rectangle draw_tile = ScaleRect(tile, scale);
+        Color base_color;
+        Color edge_color = WithAlpha(COLOR_TILE_REVEALED_EDGE, alpha);
 
-        if (pressed) {
+        if (cell->has_mine) {
+            base_color = visual->exploded ? COLOR_TILE_EXPLODED
+                                          : COLOR_TILE_MINE;
+        } else {
+            base_color = alternate ? (Color){ 38, 45, 62, 255 }
+                                   : COLOR_TILE_REVEALED;
+        }
+        if (visual->pressed) {
             base_color = ShadeColor(base_color, 0.80f);
         }
-        DrawRectangleRounded(face, 0.10f, 4, base_color);
-        DrawRectangleLinesEx(face, 1.0f, COLOR_TILE_REVEALED_EDGE);
+        face.x = draw_tile.x + 1.0f;
+        face.y = draw_tile.y + 1.0f;
+        face.width = draw_tile.width - 2.0f;
+        face.height = draw_tile.height - 2.0f;
+        if (visual->pressed) {
+            face.x += 1.0f;
+            face.y += 1.0f;
+            face.width -= 2.0f;
+            face.height -= 2.0f;
+        }
+
+        DrawRectangleRounded(face, 0.10f, 4, WithAlpha(base_color, alpha));
+        DrawRectangleLinesEx(face, 1.0f, edge_color);
         if (cell->has_mine) {
-            DrawMineIcon(tile);
+            DrawMineIcon(draw_tile, alpha);
         } else if (cell->adjacent_mines > 0) {
             char digit[2];
-            int font_size = (int)(tile.width * 0.58f);
+            int font_size = (int)(draw_tile.width * 0.58f);
             int text_width;
 
             digit[0] = (char)('0' + cell->adjacent_mines);
@@ -269,25 +444,38 @@ static void DrawCell(const Cell *cell, Rectangle tile, bool hovered,
             }
             text_width = MeasureText(digit, font_size);
             DrawText(digit,
-                     (int)(tile.x + (tile.width - (float)text_width) * 0.5f),
-                     (int)(tile.y + (tile.height - (float)font_size) * 0.5f),
-                     font_size, NumberColor(cell->adjacent_mines));
+                     (int)(draw_tile.x +
+                           (draw_tile.width - (float)text_width) * 0.5f),
+                     (int)(draw_tile.y +
+                           (draw_tile.height - (float)font_size) * 0.5f),
+                     font_size,
+                     WithAlpha(NumberColor(cell->adjacent_mines), alpha));
         }
         return;
     }
 
-    if (chord_preview) {
+    if (visual->wrong_flag) {
+        DrawRectangleRounded(face, 0.16f, 4, COLOR_TILE_WRONG_FLAG);
+        if (size >= 24) {
+            DrawRectangleRoundedLinesEx(face, 0.16f, 4, 1.0f,
+                                        WithAlpha(COLOR_TEXT, 0.25f));
+        }
+        DrawWrongFlagCross(face, 1.0f);
+        return;
+    }
+
+    if (visual->chord_preview) {
         DrawRectangleRounded(face, 0.16f, 4, COLOR_CHORD_PREVIEW);
-    } else if (pressed) {
+    } else if (visual->pressed) {
         DrawRectangleRounded(face, 0.16f, 4,
                              ShadeColor(COLOR_TILE_LIGHT, 0.84f));
-    } else if (hovered) {
+    } else if (visual->hovered) {
         DrawRectangleRounded(face, 0.16f, 4, COLOR_TILE_HOVER);
     } else {
         DrawRectangleRounded(face, 0.16f, 4, COLOR_TILE_LIGHT);
     }
 
-    if (size >= 24 && !pressed) {
+    if (size >= 24 && !visual->pressed) {
         int px = (int)face.x;
         int py = (int)face.y;
         int fw = (int)face.width;
@@ -305,18 +493,17 @@ static void DrawCell(const Cell *cell, Rectangle tile, bool hovered,
                       fh - bevel * 2, COLOR_TILE_SHADOW);
     }
 
-    if (hovered) {
+    if (visual->hovered) {
         DrawRectangleRoundedLinesEx(face, 0.16f, 4, 2.0f, COLOR_ACCENT);
     }
-    if (chord_preview) {
+    if (visual->chord_preview) {
         DrawRectangleRoundedLinesEx(face, 0.16f, 4, 2.5f, COLOR_ACCENT);
     }
 
     if (cell->flagged) {
-        DrawFlagIcon(tile);
+        DrawFlagIcon(ScaleRect(tile, visual->flag_scale));
     }
 }
-
 static bool IsTerminalStatus(const Game *game)
 {
     return game->status == GAME_STATUS_WON ||
@@ -397,22 +584,80 @@ static bool CanChordAt(const Game *game, int row, int col)
     return has_hidden_neighbor;
 }
 
-static bool RevealAtCell(Game *game, int row, int col)
+static void CaptureRevealSnapshot(const Board *board,
+                                  bool snapshot[MINEFIELD_MAX_ROWS]
+                                               [MINEFIELD_MAX_COLS])
+{
+    int row;
+    int col;
+
+    memset(snapshot, 0,
+           sizeof(bool) * MINEFIELD_MAX_ROWS * MINEFIELD_MAX_COLS);
+    for (row = 0; row < board->rows; row++) {
+        for (col = 0; col < board->cols; col++) {
+            snapshot[row][col] = board->cells[row][col].revealed;
+        }
+    }
+}
+
+static void AnimateNewReveals(UiState *ui, const Game *game,
+                              bool was_revealed[MINEFIELD_MAX_ROWS]
+                                                 [MINEFIELD_MAX_COLS],
+                              int anchor_row, int anchor_col)
+{
+    int row;
+    int col;
+
+    for (row = 0; row < game->board.rows; row++) {
+        for (col = 0; col < game->board.cols; col++) {
+            if (game->board.cells[row][col].revealed &&
+                !was_revealed[row][col]) {
+                if (game->status == GAME_STATUS_LOST) {
+                    ui->reveal_delay[row][col] = 0.0f;
+                    ui->reveal_anim[row][col] = 1.0f;
+                } else {
+                    int distance = MaxInt(AbsInt(row - anchor_row),
+                                          AbsInt(col - anchor_col));
+                    ui->reveal_delay[row][col] =
+                        REVEAL_STEP_DELAY * (float)distance;
+                    ui->reveal_anim[row][col] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
+static void TriggerExplosion(UiState *ui, int row, int col)
+{
+    ui->exploded_row = row;
+    ui->exploded_col = col;
+    ui->shake_timer = SHAKE_DURATION;
+    ui->explosion_timer = EXPLOSION_RING_DURATION;
+}
+
+static bool RevealAtCell(Game *game, UiState *ui, int row, int col)
 {
     int difficulty_index = (int)game->difficulty;
     double previous_best = game->best_seconds[difficulty_index];
+    bool was_revealed[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
     RevealOutcome outcome;
 
+    CaptureRevealSnapshot(&game->board, was_revealed);
     outcome = GameRevealCell(game, row, col);
+    if (outcome == REVEAL_OUTCOME_MINE) {
+        TriggerExplosion(ui, row, col);
+    }
+    AnimateNewReveals(ui, game, was_revealed, row, col);
     return outcome == REVEAL_OUTCOME_SAFE &&
            game->status == GAME_STATUS_WON &&
            game->best_seconds[difficulty_index] != previous_best;
 }
 
-static bool ChordAtCell(Game *game, int row, int col)
+static bool ChordAtCell(Game *game, UiState *ui, int row, int col)
 {
     int difficulty_index = (int)game->difficulty;
     double previous_best = game->best_seconds[difficulty_index];
+    bool was_revealed[MINEFIELD_MAX_ROWS][MINEFIELD_MAX_COLS];
     int dr;
     int dc;
 
@@ -420,6 +665,7 @@ static bool ChordAtCell(Game *game, int row, int col)
         return false;
     }
 
+    CaptureRevealSnapshot(&game->board, was_revealed);
     for (dr = -1; dr <= 1; dr++) {
         for (dc = -1; dc <= 1; dc++) {
             int next_row = row + dr;
@@ -434,16 +680,20 @@ static bool ChordAtCell(Game *game, int row, int col)
                 continue;
             }
             outcome = GameRevealCell(game, next_row, next_col);
-            if (outcome == REVEAL_OUTCOME_MINE ||
-                game->status == GAME_STATUS_WON) {
-                return game->status == GAME_STATUS_WON &&
-                       game->best_seconds[difficulty_index] != previous_best;
+            if (outcome == REVEAL_OUTCOME_MINE) {
+                TriggerExplosion(ui, next_row, next_col);
+                AnimateNewReveals(ui, game, was_revealed, row, col);
+                return false;
+            }
+            if (game->status == GAME_STATUS_WON) {
+                AnimateNewReveals(ui, game, was_revealed, row, col);
+                return game->best_seconds[difficulty_index] != previous_best;
             }
         }
     }
+    AnimateNewReveals(ui, game, was_revealed, row, col);
     return false;
 }
-
 static void DrawBoard(const Game *game, const UiState *ui,
                       const BoardLayout *layout)
 {
@@ -461,8 +711,24 @@ static void DrawBoard(const Game *game, const UiState *ui,
     bool mouse_on_board = MouseToCell(layout, mouse, &mouse_row, &mouse_col);
     bool gesture_down = ui->press_control != UI_CONTROL_NONE &&
                         IsMouseButtonDown(ui->press_button);
+    int shake_x = 0;
+    int shake_y = 0;
     int row;
     int col;
+
+    if (ui->shake_timer > 0.0f) {
+        float ratio = Clamp01(ui->shake_timer / SHAKE_DURATION);
+        int amplitude = 1 + (int)(ratio * 2.0f);
+        shake_x = GetRandomValue(-amplitude, amplitude);
+        shake_y = GetRandomValue(-amplitude, amplitude);
+    }
+
+    shadow.x += (float)shake_x;
+    shadow.y += (float)shake_y;
+    frame.x += (float)shake_x;
+    frame.y += (float)shake_y;
+    well.x += (float)shake_x;
+    well.y += (float)shake_y;
 
     DrawRectangleRounded(shadow, 0.02f, 6, COLOR_BOARD_SHADOW);
     DrawRectangleRounded(frame, 0.025f, 6, COLOR_PANEL_EDGE);
@@ -472,33 +738,81 @@ static void DrawBoard(const Game *game, const UiState *ui,
         for (col = 0; col < game->board.cols; col++) {
             const Cell *cell = &game->board.cells[row][col];
             Rectangle tile = {
-                (float)(layout->x + col * layout->tile_size),
-                (float)(layout->y + row * layout->tile_size),
+                (float)(layout->x + shake_x + col * layout->tile_size),
+                (float)(layout->y + shake_y + row * layout->tile_size),
                 (float)layout->tile_size,
                 (float)layout->tile_size
             };
-            bool hovered = !IsTerminalStatus(game) && mouse_on_board &&
-                           row == mouse_row && col == mouse_col &&
-                           !cell->revealed && !cell->flagged;
-            bool pressed = gesture_down &&
-                           (ui->press_control == UI_CONTROL_REVEAL ||
-                            ui->press_control == UI_CONTROL_CHORD) &&
-                           mouse_on_board &&
-                           row == mouse_row && col == mouse_col &&
-                           row == ui->press_row && col == ui->press_col;
-            bool chord_preview = ui->chord_preview_active &&
-                                 !IsTerminalStatus(game) &&
-                                 !cell->revealed && !cell->flagged &&
-                                 AbsInt(row - ui->press_row) <= 1 &&
-                                 AbsInt(col - ui->press_col) <= 1 &&
-                                 !(row == ui->press_row &&
-                                   col == ui->press_col);
+            CellVisual visual;
+            float flag_timer = ui->flag_anim[row][col];
 
-            DrawCell(cell, tile, hovered, pressed, chord_preview);
+            visual.hovered = !IsTerminalStatus(game) && mouse_on_board &&
+                             row == mouse_row && col == mouse_col &&
+                             !cell->revealed && !cell->flagged;
+            visual.pressed = gesture_down &&
+                             (ui->press_control == UI_CONTROL_REVEAL ||
+                              ui->press_control == UI_CONTROL_CHORD) &&
+                             mouse_on_board &&
+                             row == mouse_row && col == mouse_col &&
+                             row == ui->press_row &&
+                             col == ui->press_col;
+            visual.chord_preview = ui->chord_preview_active &&
+                                   !IsTerminalStatus(game) &&
+                                   !cell->revealed && !cell->flagged &&
+                                   AbsInt(row - ui->press_row) <= 1 &&
+                                   AbsInt(col - ui->press_col) <= 1 &&
+                                   !(row == ui->press_row &&
+                                     col == ui->press_col);
+            visual.exploded = game->status == GAME_STATUS_LOST &&
+                              row == ui->exploded_row &&
+                              col == ui->exploded_col && cell->has_mine;
+            visual.wrong_flag = game->status == GAME_STATUS_LOST &&
+                                cell->flagged && !cell->has_mine;
+            visual.reveal_progress = cell->revealed
+                                         ? ui->reveal_anim[row][col]
+                                         : 1.0f;
+            visual.flag_scale = 1.0f;
+            if (flag_timer > 0.0f) {
+                float progress =
+                    1.0f - Clamp01(flag_timer / FLAG_BOUNCE_DURATION);
+                visual.flag_scale =
+                    1.0f + 1.2f * progress * (1.0f - progress);
+            }
+
+            DrawCell(cell, tile, ((row + col) % 2) != 0, &visual);
+        }
+    }
+
+    if (game->status == GAME_STATUS_LOST &&
+        ui->explosion_timer > 0.0f &&
+        ui->exploded_row >= 0 && ui->exploded_row < game->board.rows &&
+        ui->exploded_col >= 0 && ui->exploded_col < game->board.cols) {
+        float progress =
+            1.0f - Clamp01(ui->explosion_timer / EXPLOSION_RING_DURATION);
+        float eased = EaseOutCubic(progress);
+        float base_radius = (float)layout->tile_size * 0.34f;
+        float max_radius = (float)layout->tile_size * 1.45f;
+        float radius = base_radius + (max_radius - base_radius) * eased;
+        float alpha = 1.0f - progress;
+        Vector2 center = {
+            (float)(layout->x + shake_x +
+                    ui->exploded_col * layout->tile_size) +
+                (float)layout->tile_size * 0.5f,
+            (float)(layout->y + shake_y +
+                    ui->exploded_row * layout->tile_size) +
+                (float)layout->tile_size * 0.5f
+        };
+        float thickness = 3.0f;
+
+        DrawRing(center, radius - thickness, radius + thickness,
+                 0.0f, 360.0f, 36, WithAlpha(COLOR_ACCENT, alpha));
+        if (radius * 0.68f > thickness) {
+            DrawRing(center, radius * 0.68f - 1.5f,
+                     radius * 0.68f + 1.5f, 0.0f, 360.0f, 36,
+                     WithAlpha(COLOR_FLAG, alpha * 0.60f));
         }
     }
 }
-
 static Rectangle RestartButtonRect(void)
 {
     return (Rectangle){ (float)(WINDOW_WIDTH - 32 - 108), 23.0f,
@@ -779,7 +1093,12 @@ static bool HandleMouseInput(Game *game, UiState *ui,
     /* 右键插旗保持即时触发；翻开与和弦则统一在松手时确认。 */
     if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && on_cell &&
         !IsTerminalStatus(game)) {
-        (void)GameToggleFlag(game, row, col);
+        bool was_flagged = game->board.cells[row][col].flagged;
+
+        if (GameToggleFlag(game, row, col) && !was_flagged &&
+            game->board.cells[row][col].flagged) {
+            ui->flag_anim[row][col] = FLAG_BOUNCE_DURATION;
+        }
     }
 
     if (ui->press_control == UI_CONTROL_NONE) {
@@ -861,7 +1180,7 @@ static bool HandleMouseInput(Game *game, UiState *ui,
             if (on_cell && row == ui->press_row && col == ui->press_col &&
                 CanRevealCellAt(game, ui->press_row, ui->press_col)) {
                 best_time_updated =
-                    RevealAtCell(game, ui->press_row, ui->press_col);
+                    RevealAtCell(game, ui, ui->press_row, ui->press_col);
             }
             ClearPress(ui);
             break;
@@ -869,7 +1188,7 @@ static bool HandleMouseInput(Game *game, UiState *ui,
             if (on_cell && row == ui->press_row && col == ui->press_col &&
                 CanChordAt(game, ui->press_row, ui->press_col)) {
                 best_time_updated =
-                    ChordAtCell(game, ui->press_row, ui->press_col);
+                    ChordAtCell(game, ui, ui->press_row, ui->press_col);
             }
             ClearPress(ui);
             break;
@@ -916,6 +1235,7 @@ int main(void)
         layout = CalculateBoardLayout(&game.board);
         best_time_updated = HandleMouseInput(&game, &ui, &layout);
         GameUpdate(&game, (double)frame_dt);
+        UpdateUiAnimations(&ui, frame_dt);
         if (best_time_updated) {
             (void)SaveBestTimes(BEST_TIMES_PATH, game.best_seconds);
         }
