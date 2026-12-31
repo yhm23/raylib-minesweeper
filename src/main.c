@@ -1121,36 +1121,32 @@ static bool HandleMouseInput(Game *game, UiState *ui,
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             int i;
 
-            if (!IsTerminalStatus(game)) {
-                for (i = 0; i < (int)DIFFICULTY_COUNT; i++) {
-                    if (CheckCollisionPointRec(mouse, DifficultyTabRect(i))) {
-                        ui->press_control = UI_CONTROL_DIFFICULTY;
-                        ui->press_button = MOUSE_BUTTON_LEFT;
-                        ui->press_index = i;
-                        break;
-                    }
-                }
-                if (ui->press_control == UI_CONTROL_NONE &&
-                    CheckCollisionPointRec(mouse, RestartButtonRect())) {
-                    ui->press_control = UI_CONTROL_RESTART;
+            for (i = 0; i < (int)DIFFICULTY_COUNT; i++) {
+                if (CheckCollisionPointRec(mouse, DifficultyTabRect(i))) {
+                    ui->press_control = UI_CONTROL_DIFFICULTY;
                     ui->press_button = MOUSE_BUTTON_LEFT;
+                    ui->press_index = i;
+                    break;
                 }
-                if (ui->press_control == UI_CONTROL_NONE && on_cell) {
-                    if (CanChordAt(game, row, col)) {
-                        ui->press_control = UI_CONTROL_CHORD;
-                        ui->press_button = MOUSE_BUTTON_LEFT;
-                        ui->press_row = row;
-                        ui->press_col = col;
-                    } else if (CanRevealCellAt(game, row, col)) {
-                        ui->press_control = UI_CONTROL_REVEAL;
-                        ui->press_button = MOUSE_BUTTON_LEFT;
-                        ui->press_row = row;
-                        ui->press_col = col;
-                    }
-                }
-            } else if (CheckCollisionPointRec(mouse, RestartButtonRect())) {
+            }
+            if (ui->press_control == UI_CONTROL_NONE &&
+                CheckCollisionPointRec(mouse, RestartButtonRect())) {
                 ui->press_control = UI_CONTROL_RESTART;
                 ui->press_button = MOUSE_BUTTON_LEFT;
+            }
+            if (ui->press_control == UI_CONTROL_NONE &&
+                !IsTerminalStatus(game) && on_cell) {
+                if (CanChordAt(game, row, col)) {
+                    ui->press_control = UI_CONTROL_CHORD;
+                    ui->press_button = MOUSE_BUTTON_LEFT;
+                    ui->press_row = row;
+                    ui->press_col = col;
+                } else if (CanRevealCellAt(game, row, col)) {
+                    ui->press_control = UI_CONTROL_REVEAL;
+                    ui->press_button = MOUSE_BUTTON_LEFT;
+                    ui->press_row = row;
+                    ui->press_col = col;
+                }
             }
         } else if (IsMouseButtonPressed(MOUSE_BUTTON_MIDDLE) &&
                    on_cell && CanChordAt(game, row, col)) {
